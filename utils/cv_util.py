@@ -456,3 +456,48 @@ def get_image_transform(
         return img
 
     return transform
+
+
+# =================== fingertip-based gripper masking ===================
+# Applied to wrist-camera frames at inference time to match the training-time
+# transform: black out gripper sides and fingertips, keyed off the orange
+# fingertip paint.
+
+_GRIPPER_MASK_PAD_X = 5   # horizontal padding beyond fingertip edge
+_GRIPPER_MASK_PAD_Y = 42  # vertical padding above top of fingertip
+
+
+def _find_fingertip_bounds(img: np.ndarray):
+    """img is HxWx3 RGB uint8. Returns (left_x, right_x, top_y) or None."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+    orange_mask = cv2.inRange(hsv, np.array([5, 150, 150]), np.array([25, 255, 255]))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    orange_mask = cv2.morphologyEx(orange_mask, cv2.MORPH_OPEN, kernel)
+    orange_mask = cv2.morphologyEx(orange_mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(orange_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    blobs = [cv2.boundingRect(c) for c in contours if cv2.contourArea(c) > 200]
+    if not blobs:
+        return None
+    w = img.shape[1]
+    left_blobs  = [b for b in blobs if b[0] + b[2] // 2 < w // 2]
+    right_blobs = [b for b in blobs if b[0] + b[2] // 2 >= w // 2]
+    if not left_blobs or not right_blobs:
+        return None
+    left_x  = max(b[0] + b[2] for b in left_blobs)  + _GRIPPER_MASK_PAD_X
+    right_x = min(b[0]        for b in right_blobs) - _GRIPPER_MASK_PAD_X
+    top_y   = min(b[1]        for b in left_blobs + right_blobs) - _GRIPPER_MASK_PAD_Y
+    return left_x, right_x, top_y
+
+
+def apply_gripper_mask(img: np.ndarray) -> np.ndarray:
+    """Black out gripper sides and fingertips. img is HxWx3 RGB uint8."""
+    bounds = _find_fingertip_bounds(img)
+    if bounds is None:
+        return img
+    left_x, right_x, top_y = bounds
+    out = img.copy()
+    out[top_y:, :left_x]  = 0
+    out[top_y:, right_x:] = 0
+    return out

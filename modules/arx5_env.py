@@ -8,7 +8,7 @@ from multiprocessing.managers import SharedMemoryManager
 from modules.arx5_controller import Arx5Controller
 from peripherals.multi_uvc_camera import MultiUvcCamera, VideoRecorder
 from modules.timestamp_accumulator import TimestampActionAccumulator, ObsAccumulator
-from utils.cv_util import draw_predefined_mask
+from utils.cv_util import apply_gripper_mask, draw_predefined_mask
 from peripherals.multi_camera_visualizer import MultiCameraVisualizer
 from modules.replay_buffer import ReplayBuffer
 from utils.cv2_util import get_image_transform, optimal_row_cols
@@ -152,6 +152,9 @@ class Arx5Env:
                     else:
                         img = fisheye_converter.forward(img)
                         img = img[..., ::-1]
+                    # Match the training-time transform: black out gripper sides
+                    # and fingertips using orange-fingertip HSV detection.
+                    img = apply_gripper_mask(img)
                     if obs_float32:
                         img = img.astype(np.float32) / 255
                     data["color"] = img
