@@ -14,7 +14,7 @@ Press "C" to start evaluation (hand control over to policy).
 Press "Q" to exit program.
 
 ================ Policy in control ==============
-Make sure you can hit the robot hardware emergency-stop button quickly! 
+Make sure you can hit the robot hardware emergency-stop button quickly!
 
 Recording control:
 Press "S" to stop evaluation and gain control back.
@@ -51,6 +51,7 @@ from utils.real_inference_util import (
 from peripherals.spacemouse_shared_memory import Spacemouse
 from utils.pose_util import pose_to_mat, mat_to_pose
 from modules.arx5_env import Arx5Env
+from utils.cv_util import mask_wrist_obs_inplace
 import zmq
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
@@ -256,30 +257,32 @@ def main(
 
     print("steps_per_inference:", steps_per_inference)
     with SharedMemoryManager() as shm_manager:
-        with Spacemouse(
-            shm_manager=shm_manager, deadzone=0.1
-        ) as sm, KeystrokeCounter() as key_counter, Arx5Env(
-            output_dir=output,
-            robots_config=robots_config,
-            frequency=frequency,
-            obs_image_resolution=obs_res,
-            obs_float32=True,
-            camera_reorder=[int(x) for x in camera_reorder],
-            init_joints=init_joints,
-            enable_multi_cam_vis=False,
-            # latency
-            camera_obs_latency=0.17,
-            # obs
-            camera_obs_horizon=cfg.task.shape_meta.obs.camera0_rgb.horizon,
-            robot_obs_horizon=cfg.task.shape_meta.obs.robot0_eef_pos.horizon,
-            no_mirror=no_mirror,
-            # fisheye_converter=fisheye_converter,
-            mirror_swap=mirror_swap,
-            # action
-            max_pos_speed=2.0,
-            max_rot_speed=6.0,
-            shm_manager=shm_manager,
-        ) as env:
+        with (
+            Spacemouse(shm_manager=shm_manager, deadzone=0.1) as sm,
+            KeystrokeCounter() as key_counter,
+            Arx5Env(
+                output_dir=output,
+                robots_config=robots_config,
+                frequency=frequency,
+                obs_image_resolution=obs_res,
+                obs_float32=True,
+                camera_reorder=[int(x) for x in camera_reorder],
+                init_joints=init_joints,
+                enable_multi_cam_vis=False,
+                # latency
+                camera_obs_latency=0.17,
+                # obs
+                camera_obs_horizon=cfg.task.shape_meta.obs.camera0_rgb.horizon,
+                robot_obs_horizon=cfg.task.shape_meta.obs.robot0_eef_pos.horizon,
+                no_mirror=no_mirror,
+                # fisheye_converter=fisheye_converter,
+                mirror_swap=mirror_swap,
+                # action
+                max_pos_speed=2.0,
+                max_rot_speed=6.0,
+                shm_manager=shm_manager,
+            ) as env,
+        ):
             cv2.setNumThreads(2)
             print("Waiting for camera")
             time.sleep(1.0)
@@ -301,6 +304,7 @@ def main(
 
             print(f"Warming up policy inference")
             obs = env.get_obs()
+            mask_wrist_obs_inplace(obs, obs["robot0_gripper_width"])
             print(obs)
             episode_start_pose = list()
             for robot_id in range(len(robots_config)):
@@ -367,6 +371,7 @@ def main(
 
                     # pump obs
                     obs = env.get_obs()
+                    mask_wrist_obs_inplace(obs, obs["robot0_gripper_width"])
 
                     # visualize
                     episode_id = env.replay_buffer.n_episodes
@@ -404,6 +409,23 @@ def main(
                         color=(255, 255, 255),
                     )
                     cv2.imshow("default", vis_img[..., ::-1])
+                    if "camera0_rgb_raw" in obs:
+                        _raw = obs["camera0_rgb_raw"][-1]
+                        _masked = obs["camera0_rgb"][-1]
+                        if _raw.dtype != np.uint8:
+                            _raw = (_raw * 255).astype(np.uint8)
+                        if _masked.dtype != np.uint8:
+                            _masked = (_masked * 255).astype(np.uint8)
+                        _dbg = np.concatenate([_raw, _masked], axis=1)
+                        _dbg = cv2.resize(
+                            _dbg, (_dbg.shape[1] * 2, _dbg.shape[0] * 2),
+                            interpolation=cv2.INTER_NEAREST,
+                        )
+                        cv2.putText(_dbg, "RAW", (10, 20), cv2.FONT_HERSHEY_SIMPLEX,
+                                    0.6, (255, 255, 255), 2, cv2.LINE_AA)
+                        cv2.putText(_dbg, "MASKED", (_dbg.shape[1] // 2 + 10, 20),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
+                        cv2.imshow("wrist_mask_debug", _dbg[..., ::-1])
                     _ = cv2.pollKey()
                     press_events = key_counter.get_press_events()
                     start_policy = False
@@ -518,6 +540,7 @@ def main(
 
                     # get current pose
                     obs = env.get_obs()
+                    mask_wrist_obs_inplace(obs, obs["robot0_gripper_width"])
                     episode_start_pose = list()
                     for robot_id in range(len(robots_config)):
                         pose = np.concatenate(
@@ -542,6 +565,7 @@ def main(
 
                         # get obs
                         obs = env.get_obs()
+                        mask_wrist_obs_inplace(obs, obs["robot0_gripper_width"])
                         obs_timestamps = obs["timestamp"]
                         print(f"Obs latency {time.time() - obs_timestamps[-1]}")
 
@@ -656,6 +680,23 @@ def main(
                             color=(255, 255, 255),
                         )
                         cv2.imshow("default", vis_img[..., ::-1])
+                        if "camera0_rgb_raw" in obs:
+                            _raw = obs["camera0_rgb_raw"][-1]
+                            _masked = obs["camera0_rgb"][-1]
+                            if _raw.dtype != np.uint8:
+                                _raw = (_raw * 255).astype(np.uint8)
+                            if _masked.dtype != np.uint8:
+                                _masked = (_masked * 255).astype(np.uint8)
+                            _dbg = np.concatenate([_raw, _masked], axis=1)
+                            _dbg = cv2.resize(
+                                _dbg, (_dbg.shape[1] * 2, _dbg.shape[0] * 2),
+                                interpolation=cv2.INTER_NEAREST,
+                            )
+                            cv2.putText(_dbg, "RAW", (10, 20), cv2.FONT_HERSHEY_SIMPLEX,
+                                        0.6, (255, 255, 255), 2, cv2.LINE_AA)
+                            cv2.putText(_dbg, "MASKED", (_dbg.shape[1] // 2 + 10, 20),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
+                            cv2.imshow("wrist_mask_debug", _dbg[..., ::-1])
 
                         _ = cv2.pollKey()
                         press_events = key_counter.get_press_events()

@@ -458,46 +458,83 @@ def get_image_transform(
     return transform
 
 
-# =================== fingertip-based gripper masking ===================
-# Applied to wrist-camera frames at inference time to match the training-time
-# transform: black out gripper sides and fingertips, keyed off the orange
-# fingertip paint.
+# =================== deployment-time wrist-camera masking ===================
+# Mirrors the training pipeline: static palm polygon, then a dynamic
+# proprioceptive fingertip mask driven by the current gripper opening width.
 
-_GRIPPER_MASK_PAD_X = 5   # horizontal padding beyond fingertip edge
-_GRIPPER_MASK_PAD_Y = 42  # vertical padding above top of fingertip
+_STATIC_MASK_SRC_RES = (2028, 2704)  # H, W the polygon points are defined in
+_STATIC_MASK_LEFT_PTS = [
+    [1352, 1730],
+    [1100, 1700],
+    [650, 1500],
+    [0, 1350],
+    [0, 2028],
+    [1352, 2704],
+]
 
-
-def _find_fingertip_bounds(img: np.ndarray):
-    """img is HxWx3 RGB uint8. Returns (left_x, right_x, top_y) or None."""
-    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
-    orange_mask = cv2.inRange(hsv, np.array([5, 150, 150]), np.array([25, 255, 255]))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    orange_mask = cv2.morphologyEx(orange_mask, cv2.MORPH_OPEN, kernel)
-    orange_mask = cv2.morphologyEx(orange_mask, cv2.MORPH_CLOSE, kernel)
-    contours, _ = cv2.findContours(orange_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return None
-    blobs = [cv2.boundingRect(c) for c in contours if cv2.contourArea(c) > 200]
-    if not blobs:
-        return None
-    w = img.shape[1]
-    left_blobs  = [b for b in blobs if b[0] + b[2] // 2 < w // 2]
-    right_blobs = [b for b in blobs if b[0] + b[2] // 2 >= w // 2]
-    if not left_blobs or not right_blobs:
-        return None
-    left_x  = max(b[0] + b[2] for b in left_blobs)  + _GRIPPER_MASK_PAD_X
-    right_x = min(b[0]        for b in right_blobs) - _GRIPPER_MASK_PAD_X
-    top_y   = min(b[1]        for b in left_blobs + right_blobs) - _GRIPPER_MASK_PAD_Y
-    return left_x, right_x, top_y
+_PROPRIO_LEFT_X_SLOPE = -177.1053
+_PROPRIO_LEFT_X_INTERCEPT = 110.1743
+_PROPRIO_RIGHT_X_SLOPE = 190.0521
+_PROPRIO_RIGHT_X_INTERCEPT = 113.7109
+_PROPRIO_FIXED_TOP_Y = 104  # rows 0–103 are always untouched
 
 
-def apply_gripper_mask(img: np.ndarray) -> np.ndarray:
-    """Black out gripper sides and fingertips. img is HxWx3 RGB uint8."""
-    bounds = _find_fingertip_bounds(img)
-    if bounds is None:
-        return img
-    left_x, right_x, top_y = bounds
+def _static_gripper_polygon():
+    left_coords = pixel_coords_to_canonical(_STATIC_MASK_LEFT_PTS, _STATIC_MASK_SRC_RES)
+    right_coords = left_coords.copy()
+    right_coords[:, 0] *= -1
+    return np.stack([left_coords, right_coords])
+
+
+def apply_static_gripper_mask(img: np.ndarray) -> np.ndarray:
+    """Black out the static gripper palm polygon (in-place). Any HxWx3 image."""
+    for coords in _static_gripper_polygon():
+        pts = canonical_to_pixel_coords(coords, img.shape[:2])
+        pts = np.round(pts).astype(np.int32)
+        cv2.fillPoly(img, [pts], color=(0, 0, 0))
+    return img
+
+
+def apply_gripper_mask_proprioceptive(img: np.ndarray, gripper_width: float) -> np.ndarray:
+    """Black out dynamic gripper-arm columns based on current opening width (metres)."""
+    left_x = int(round(_PROPRIO_LEFT_X_SLOPE * gripper_width + _PROPRIO_LEFT_X_INTERCEPT))
+    right_x = int(round(_PROPRIO_RIGHT_X_SLOPE * gripper_width + _PROPRIO_RIGHT_X_INTERCEPT))
+    left_x = max(0, min(left_x, img.shape[1]))
+    right_x = max(0, min(right_x, img.shape[1]))
     out = img.copy()
-    out[top_y:, :left_x]  = 0
-    out[top_y:, right_x:] = 0
+    out[_PROPRIO_FIXED_TOP_Y:, :left_x] = 0
+    out[_PROPRIO_FIXED_TOP_Y:, right_x:] = 0
     return out
+
+
+def mask_wrist_obs_inplace(
+    obs: dict,
+    gripper_widths: np.ndarray,
+    key: str = "camera0_rgb",
+) -> None:
+    """Apply static + proprioceptive wrist masks to obs[key] in-place across T.
+
+    gripper_widths: (T,) or (T,1) array in metres, aligned with obs[key].
+    Stores the unmasked copy at obs[key + "_raw"] for viz.
+    Accepts obs[key] of shape (T,H,W,3) as either uint8 [0,255] or float [0,1].
+    """
+    if key not in obs:
+        return
+    imgs = obs[key]
+    obs[key + "_raw"] = imgs.copy()
+    gws = np.asarray(gripper_widths).reshape(-1).astype(float)
+    if gws.shape[0] != imgs.shape[0]:
+        raise ValueError(
+            f"gripper_widths length {gws.shape[0]} != image horizon {imgs.shape[0]}"
+        )
+    is_float = imgs.dtype != np.uint8
+    for t in range(imgs.shape[0]):
+        frame = imgs[t]
+        if is_float:
+            frame = (frame * 255).astype(np.uint8)
+        frame = apply_static_gripper_mask(frame)
+        frame = apply_gripper_mask_proprioceptive(frame, gws[t])
+        if is_float:
+            imgs[t] = frame.astype(imgs.dtype) / 255
+        else:
+            imgs[t] = frame
